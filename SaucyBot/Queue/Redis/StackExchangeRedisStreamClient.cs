@@ -23,6 +23,15 @@ public sealed class StackExchangeRedisStreamClient(
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // XGROUP CREATE is refused with OOM once the server reaches maxmemory
+            // under noeviction, even when the group already exists. Check with a
+            // read-only command first so a full queue applies backpressure instead
+            // of failing startup.
+            if (await GroupExistsAsync(cancellationToken))
+            {
+                return;
+            }
+
             // WaitAsync cancels this caller's wait; it cannot cancel an issued Redis command.
             await _database.StreamCreateConsumerGroupAsync(_options.StreamName, _options.ConsumerGroup, "0-0", createStream: true)
                 .WaitAsync(cancellationToken);
@@ -34,6 +43,19 @@ public sealed class StackExchangeRedisStreamClient(
         {
             RecordBackendTimeout("startup");
             throw;
+        }
+    }
+
+    private async Task<bool> GroupExistsAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var groups = await _database.StreamGroupInfoAsync(_options.StreamName).WaitAsync(cancellationToken);
+            return groups.Any(group => group.Name == _options.ConsumerGroup);
+        }
+        catch (RedisServerException exception) when (exception.Message.Contains("no such key", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
         }
     }
 
@@ -118,6 +140,10 @@ public sealed class StackExchangeRedisStreamClient(
 
         if (entries.Length == 0)
         {
+            // XREADGROUP creates the consumer even when it returns nothing, and each
+            // read uses a one-off owner name, so an idle worker would otherwise leave
+            // one empty consumer record per poll until the server runs out of memory.
+            await DeleteUnusedConsumerAsync(owner, cancellationToken);
             await Task.Delay(_options.RetryDelay, cancellationToken);
             return null;
         }
@@ -187,6 +213,9 @@ public sealed class StackExchangeRedisStreamClient(
                 {
                     if (cursor == "0-0")
                     {
+                        // Every XAUTOCLAIM in this call used the same one-off owner
+                        // and claimed nothing, so it owns no pending entries.
+                        await DeleteUnusedConsumerAsync(owner, cancellationToken);
                         return null;
                     }
 
@@ -218,6 +247,32 @@ public sealed class StackExchangeRedisStreamClient(
         finally
         {
             reclaimLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Removes a one-off consumer record that received no entries.
+    /// </summary>
+    /// <remarks>
+    /// Only call this for an owner whose commands all returned no entries: XGROUP
+    /// DELCONSUMER also drops the consumer's pending entries. A failure is logged
+    /// and ignored, because a leftover empty consumer is removed by later cleanup.
+    /// </remarks>
+    private async Task DeleteUnusedConsumerAsync(string owner, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _database.StreamDeleteConsumerAsync(_options.StreamName, _options.ConsumerGroup, owner)
+                .WaitAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is RedisException or TimeoutException)
+        {
+            if (exception is RedisTimeoutException)
+            {
+                RecordBackendTimeout("consumer_cleanup");
+            }
+
+            _logger.LogWarning(exception, "Could not remove unused stream consumer {Consumer}", owner);
         }
     }
 
